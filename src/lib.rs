@@ -16,6 +16,10 @@ pub struct UkiConfig {
     pub cmdline: String,
     /// Output path for the .efi file.
     pub output: PathBuf,
+    /// The systemd EFI stub the UKI is built on (`linuxx64.efi.stub`), from
+    /// the rootfs the image is built from, so the UKI does not depend on the
+    /// build machine. Passed to ukify as `--stub`.
+    pub stub: PathBuf,
     /// Optional OS branding for boot menu display.
     pub os_release: Option<OsRelease>,
 }
@@ -63,12 +67,14 @@ impl UkiConfig {
         initrd: impl Into<PathBuf>,
         cmdline: impl Into<String>,
         output: impl Into<PathBuf>,
+        stub: impl Into<PathBuf>,
     ) -> Self {
         Self {
             kernel: kernel.into(),
             initrd: initrd.into(),
             cmdline: cmdline.into(),
             output: output.into(),
+            stub: stub.into(),
             os_release: None,
         }
     }
@@ -95,13 +101,15 @@ impl OsRelease {
     }
 }
 
-/// Uses `ukify` from systemd. Requires systemd-ukify to be installed.
+/// Uses `ukify` from systemd on the stub in `config.stub`. Requires
+/// systemd-ukify to be installed; ukify only assembles the PE sections.
 ///
 /// # Errors
 ///
 /// Returns an error if:
 /// - `ukify` is not installed
 /// - The kernel or initrd files don't exist
+/// - The EFI stub (`config.stub`) does not exist
 /// - The output directory cannot be created
 /// - `ukify` fails to build the UKI
 pub fn build_uki(config: &UkiConfig) -> Result<()> {
@@ -110,6 +118,16 @@ pub fn build_uki(config: &UkiConfig) -> Result<()> {
     }
     if !config.initrd.exists() {
         bail!("Initrd not found: {}", config.initrd.display());
+    }
+    if !config.stub.is_file() {
+        bail!(
+            "the EFI stub {} does not exist, so the UKI {} cannot be built. \
+The stub comes from the rootfs the image is built from: systemd-boot-unsigned on LevitateOS, \
+systemd-efistub on AcornOS. Add that package to the variant's rootfs and rebuild it, \
+or pass the path of a linuxx64.efi.stub that exists",
+            config.stub.display(),
+            config.output.display()
+        );
     }
 
     if let Some(parent) = config.output.parent() {
@@ -132,6 +150,8 @@ pub fn build_uki(config: &UkiConfig) -> Result<()> {
         .arg(&config.kernel)
         .arg("--initrd")
         .arg(&config.initrd)
+        .arg("--stub")
+        .arg(&config.stub)
         .arg("--cmdline")
         .arg(at_file(&cmdline_file))
         .arg("--output")
@@ -167,4 +187,51 @@ fn at_file(path: &std::path::Path) -> std::ffi::OsString {
     let mut arg = std::ffi::OsString::from("@");
     arg.push(path);
     arg
+}
+
+/// The kernel command line built into the UKI at `uki`: its `.cmdline` PE
+/// section, without trailing NULs. A UKI without one has an empty line.
+pub fn read_cmdline(uki: &std::path::Path) -> Result<String> {
+    Ok(match read_section(uki, ".cmdline")? {
+        Some(bytes) => String::from_utf8_lossy(&bytes).trim_end_matches('\0').trim_end().to_string(),
+        None => String::new(),
+    })
+}
+
+/// The bytes of the PE section `name` (such as `.initrd` or `.cmdline`) in
+/// the UKI at `uki`, cut to the section's virtual size; `None` when the UKI
+/// has no such section.
+pub fn read_section(uki: &std::path::Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let data = std::fs::read(uki).with_context(|| format!("reading {}", uki.display()))?;
+    let bad = || anyhow::anyhow!("{} is not a PE image", uki.display());
+    let u16_at = |at: usize| -> Result<usize> {
+        data.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(bad)
+    };
+    let u32_at = |at: usize| -> Result<usize> {
+        data.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or_else(bad)
+    };
+    if data.get(..2) != Some(b"MZ") {
+        return Err(bad());
+    }
+    let pe = u32_at(0x3c)?;
+    if data.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return Err(bad());
+    }
+    let mut wanted = [0u8; 8];
+    if name.len() > wanted.len() {
+        anyhow::bail!("PE section names have at most 8 bytes; '{name}' has {}", name.len());
+    }
+    wanted[..name.len()].copy_from_slice(name.as_bytes());
+    let sections = u16_at(pe + 6)?;
+    let table = pe + 24 + u16_at(pe + 20)?;
+    for index in 0..sections {
+        let header = table + index * 40;
+        if data.get(header..header + 8).ok_or_else(bad)? != wanted {
+            continue;
+        }
+        let size = u32_at(header + 8)?.min(u32_at(header + 16)?);
+        let start = u32_at(header + 20)?;
+        return Ok(Some(data.get(start..start + size).ok_or_else(bad)?.to_vec()));
+    }
+    Ok(None)
 }
