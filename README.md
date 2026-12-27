@@ -1,9 +1,49 @@
 # recuki
 
-Library that builds Unified Kernel Images (UKI) from kernel + initramfs + cmdline with `ukify` from systemd. Used by `reciso` and `distro-builder`; there is no command-line binary.
+Build, sign and read Unified Kernel Images from Rust.
 
-A UKI combines kernel, initramfs and boot parameters into a single UEFI PE binary, so Secure Boot has one file to sign. Signing is optional: `UkiConfig::secure_boot` (`recuki::SecureBootArgs` on CLIs: `--secureboot-private-key` plus `--secureboot-certificate`) signs the UKI while ukify builds it; without both, the UKI is unsigned, exactly as before. `sign_efi` signs an already-built PE binary (systemd-boot) with the same key, through `systemd-sbsign` (systemd 257 or newer) or `sbsign`. The owner creates the key; no key is stored or generated here.
+A Unified Kernel Image (UKI) is one UEFI file that holds a Linux kernel, its initramfs and its command line. The firmware or a boot loader starts it directly, and Secure Boot has a single file to check.
 
-Every UKI is built on an explicit EFI stub, `UkiConfig::stub`, passed to ukify as `--stub`. Callers pass the stub of the rootfs the image is built from (`<rootfs>/usr/lib/systemd/boot/efi/linuxx64.efi.stub`: `systemd-boot-unsigned` on LevitateOS, `systemd-efistub` on AcornOS), so the UKI does not depend on the build machine. `build_uki` refuses when the stub file does not exist. The host's `ukify` only assembles the sections.
+recuki is a library around systemd's `ukify`. LevitateOS, EmberOS and AcornOS use it for their images, and [reciso](https://github.com/LevitateOS/reciso) uses it for the boot entries of an ISO. There is no command-line program.
 
-recuki also reads UKIs back: `read_section(uki, name)` returns the bytes of one PE section (`.initrd`, `.cmdline`, ...), or `None` when there is none, and `read_cmdline(uki)` returns the built-in kernel command line (the `.cmdline` section without trailing NULs; empty when the UKI has none). The builder's release-media gate (`distro-builder`'s `release_media`) uses them to check what a release ISO actually boots: the command line of each live UKI, and the initramfs inside it.
+## Use
+
+```rust
+use recuki::{build_uki, read_cmdline, UkiConfig};
+
+let config = UkiConfig::new(
+    "vmlinuz",
+    "initramfs.img",
+    "root=LABEL=MYOS",
+    "myos.efi",
+    "/usr/lib/systemd/boot/efi/linuxx64.efi.stub",
+);
+build_uki(&config)?;
+assert_eq!(read_cmdline("myos.efi".as_ref())?, "root=LABEL=MYOS");
+```
+
+- **The stub.** Every UKI is built on the EFI stub you name. Take it from the system the image is for, not from the computer you build on: that computer's `ukify` only puts the parts together. A missing stub is an error.
+- **Signing.** Set `UkiConfig::secure_boot` to a private key and its certificate, and the UKI is signed while it is built. `sign_efi` signs another UEFI program, such as systemd-boot, with the same key. Without a key the UKI is unsigned. You make and keep the key; recuki only takes its path.
+- **Reading.** `read_section` returns one part of a UKI (`.initrd`, `.cmdline`, ...) and `read_cmdline` its kernel command line, so you can check what an image really starts.
+- **Command-line options.** `SecureBootArgs` and `OsReleaseArgs` are ready-made [clap](https://docs.rs/clap) arguments for programs that use recuki.
+
+## Requirements
+
+- Linux on x86_64
+- `ukify` (on Fedora: `sudo dnf install systemd-ukify`)
+- an EFI stub, `linuxx64.efi.stub` (Fedora: `systemd-boot-unsigned`; Alpine: `systemd-efistub`)
+- for signing: `sbsign` (on Fedora: `sudo dnf install sbsigntools`); `sign_efi` also takes `systemd-sbsign` (systemd 257 or newer) when it is on the `PATH`
+
+## Building
+
+recuki is built inside the LevitateOS repository, with the crates it shares (Linux x86_64, Rust 1.93 or newer):
+
+```sh
+git clone --recurse-submodules https://github.com/LevitateOS/LevitateOS.git
+cd LevitateOS
+cargo build --release -p recuki
+```
+
+## License
+
+MIT OR Apache-2.0, at your choice: [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE).

@@ -4,17 +4,17 @@
 //! cmdline into one PE binary, so Secure Boot has a single file to sign.
 //!
 //! Signing is optional and off by default: without a [`SecureBootSign`] the
-//! UKI is built unsigned, exactly as before. With one, ukify signs the UKI
+//! UKI is built unsigned. With one, ukify signs the UKI
 //! while building it (`--secureboot-private-key`/`--secureboot-certificate`).
 //! [`sign_efi`] signs an already-built PE binary (such as systemd-boot) with
 //! the same key, through `systemd-sbsign` (systemd 257 or newer) or `sbsign`.
-//! The owner creates the signing key; it is given by path and never stored here.
+//! The signing key is given by path and never stored here.
 
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use std::process::Command;
 
-/// A Secure Boot signing key, given by path (the owner creates and keeps it).
+/// A Secure Boot signing key, given by path.
 #[derive(Debug, Clone)]
 pub struct SecureBootSign {
     /// The PEM private key ukify/`systemd-sbsign`/`sbsign` signs with.
@@ -76,7 +76,7 @@ pub struct UkiConfig {
     /// the rootfs the image is built from, so the UKI does not depend on the
     /// build machine. Passed to ukify as `--stub`.
     pub stub: PathBuf,
-    /// Sign the UKI while building it (`None` builds it unsigned, as before).
+    /// Sign the UKI while building it (`None` builds it unsigned).
     pub secure_boot: Option<SecureBootSign>,
     /// Optional OS branding for boot menu display.
     pub os_release: Option<OsRelease>,
