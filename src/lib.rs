@@ -14,6 +14,9 @@ use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use std::process::Command;
 
+/// systemd's signing tool (systemd 257 or newer), which is not on the `PATH`.
+const SYSTEMD_SBSIGN: &str = "/usr/lib/systemd/systemd-sbsign";
+
 /// A Secure Boot signing key, given by path.
 #[derive(Debug, Clone)]
 pub struct SecureBootSign {
@@ -215,6 +218,8 @@ or pass the path of a linuxx64.efi.stub that exists",
 
     let mut cmd = Command::new("ukify");
     cmd.arg("build")
+        // Not the build machine's ukify.conf.
+        .arg("--config=/dev/null")
         .arg("--linux")
         .arg(&config.kernel)
         .arg("--initrd")
@@ -238,6 +243,11 @@ or pass the path of a linuxx64.efi.stub that exists",
             .arg(&sign.private_key)
             .arg("--secureboot-certificate")
             .arg(&sign.certificate);
+        // Else ukify signs with sbsign. systemd-sbsign cannot tell whether
+        // the kernel is already signed, so ukify has to be told to sign it.
+        if std::path::Path::new(SYSTEMD_SBSIGN).is_file() {
+            cmd.arg("--signtool=systemd-sbsign").arg("--sign-kernel");
+        }
     }
 
     let output = cmd
@@ -291,7 +301,7 @@ pub fn sign_efi(input: &std::path::Path, output: &std::path::Path, key: &SecureB
     // is installed runs.
     let attempts: Vec<(&str, Vec<std::ffi::OsString>)> = vec![
         (
-            "systemd-sbsign",
+            SYSTEMD_SBSIGN,
             vec![
                 "sign".into(),
                 format!("--private-key={}", key.private_key.display()).into(),

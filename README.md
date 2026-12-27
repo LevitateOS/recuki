@@ -32,7 +32,7 @@ assert_eq!(read_cmdline("myos.efi".as_ref())?, "root=LABEL=MYOS");
 - Linux on x86_64
 - `ukify` (on Fedora: `sudo dnf install systemd-ukify`)
 - an EFI stub, `linuxx64.efi.stub` (Fedora: `systemd-boot-unsigned`; Alpine: `systemd-efistub`)
-- for signing: `sbsign` (on Fedora: `sudo dnf install sbsigntools`); `sign_efi` also takes `systemd-sbsign` (systemd 257 or newer) when it is on the `PATH`
+- for signing: `sbsign` (on Fedora: `sudo dnf install sbsigntools`); `/usr/lib/systemd/systemd-sbsign` (systemd 257 or newer) does instead and is used first
 
 ## Building
 
