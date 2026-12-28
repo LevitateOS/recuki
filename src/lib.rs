@@ -11,8 +11,10 @@
 //! The signing key is given by path and never stored here.
 
 use anyhow::{bail, Context, Result};
-use std::path::PathBuf;
-use std::process::Command;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// systemd's signing tool (systemd 257 or newer), which is not on the `PATH`.
 const SYSTEMD_SBSIGN: &str = "/usr/lib/systemd/systemd-sbsign";
@@ -142,6 +144,37 @@ impl UkiConfig {
     }
 }
 
+fn escape_os_release_quoted(field: &str, value: &str) -> Result<String> {
+    if value.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+        bail!("os-release {field} must not contain newline, carriage return, or NUL characters");
+    }
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' | '"' | '$' | '`' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    Ok(out)
+}
+
+fn validate_os_release_id(id: &str) -> Result<&str> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        bail!(
+            "os-release ID '{}' must be non-empty and contain only ASCII letters, digits, '.', '_', or '-'",
+            id
+        );
+    }
+    Ok(id)
+}
+
 impl OsRelease {
     pub fn new(name: impl Into<String>, id: impl Into<String>, version: impl Into<String>) -> Self {
         Self {
@@ -151,15 +184,41 @@ impl OsRelease {
         }
     }
 
-    /// Generate os-release file content.
-    pub fn to_content(&self) -> String {
-        format!(
-            "NAME=\"{}\"\n\
-             ID={}\n\
-             VERSION=\"{}\"\n\
-             PRETTY_NAME=\"{} {}\"\n",
-            self.name, self.id, self.version, self.name, self.version
-        )
+    /// Generate os-release file content per `os-release(5)`.
+    pub fn to_content(&self) -> Result<String> {
+        let name = escape_os_release_quoted("NAME", &self.name)?;
+        let id = validate_os_release_id(&self.id)?;
+        let version = escape_os_release_quoted("VERSION", &self.version)?;
+        Ok(format!(
+            "NAME=\"{name}\"\n\
+             ID={id}\n\
+             VERSION=\"{version}\"\n\
+             PRETTY_NAME=\"{name} {version}\"\n"
+        ))
+    }
+}
+
+fn flag_path(flag: &str, path: &Path) -> OsString {
+    let mut arg = OsString::from(flag);
+    arg.push("=");
+    arg.push(path);
+    arg
+}
+
+fn flag_at_file(flag: &str, path: &Path) -> OsString {
+    let mut arg = OsString::from(flag);
+    arg.push("=@");
+    arg.push(path);
+    arg
+}
+
+fn safe_path(path: &Path) -> OsString {
+    if path.as_os_str().as_bytes().starts_with(b"-") {
+        let mut out = OsString::from("./");
+        out.push(path.as_os_str());
+        out
+    } else {
+        path.as_os_str().to_os_string()
     }
 }
 
@@ -177,6 +236,12 @@ impl OsRelease {
 /// - The output directory cannot be created
 /// - `ukify` fails to build the UKI (or to sign it, when asked)
 pub fn build_uki(config: &UkiConfig) -> Result<()> {
+    build_uki_in(config, None)
+}
+
+/// Like [`build_uki`], creating the temporary `ukify` scratch directory inside
+/// `scratch_parent` (when given) instead of the system temp directory.
+pub fn build_uki_in(config: &UkiConfig, scratch_parent: Option<&Path>) -> Result<()> {
     if let Some(ref sign) = config.secure_boot {
         if !sign.private_key.is_file() {
             bail!("cannot sign the UKI: the private key {} does not exist", sign.private_key.display());
@@ -211,7 +276,13 @@ or pass the path of a linuxx64.efi.stub that exists",
     }
 
     // ukify reads the cmdline and os-release from files (`@path`).
-    let scratch = tempfile::tempdir().context("creating ukify scratch directory")?;
+    let scratch = match scratch_parent {
+        Some(parent) => tempfile::Builder::new()
+            .prefix("ukify-")
+            .tempdir_in(parent)
+            .context("creating ukify scratch directory")?,
+        None => tempfile::tempdir().context("creating ukify scratch directory")?,
+    };
     let cmdline_file = scratch.path().join("cmdline");
     std::fs::write(&cmdline_file, &config.cmdline)
         .with_context(|| format!("Failed to write cmdline file: {}", cmdline_file.display()))?;
@@ -220,48 +291,49 @@ or pass the path of a linuxx64.efi.stub that exists",
     cmd.arg("build")
         // Not the build machine's ukify.conf.
         .arg("--config=/dev/null")
-        .arg("--linux")
-        .arg(&config.kernel)
-        .arg("--initrd")
-        .arg(&config.initrd)
-        .arg("--stub")
-        .arg(&config.stub)
-        .arg("--cmdline")
-        .arg(at_file(&cmdline_file))
-        .arg("--output")
-        .arg(&config.output);
+        .arg(flag_path("--linux", &config.kernel))
+        .arg(flag_path("--initrd", &config.initrd))
+        .arg(flag_path("--stub", &config.stub))
+        .arg(flag_at_file("--cmdline", &cmdline_file))
+        .arg(flag_path("--output", &config.output));
 
     if let Some(ref os_release) = config.os_release {
         let path = scratch.path().join("os-release");
-        std::fs::write(&path, os_release.to_content())
+        let content = os_release.to_content()?;
+        std::fs::write(&path, content)
             .with_context(|| format!("Failed to write os-release file: {}", path.display()))?;
-        cmd.arg("--os-release").arg(at_file(&path));
+        cmd.arg(flag_at_file("--os-release", &path));
     }
 
     if let Some(ref sign) = config.secure_boot {
-        cmd.arg("--secureboot-private-key")
-            .arg(&sign.private_key)
-            .arg("--secureboot-certificate")
-            .arg(&sign.certificate);
+        cmd.arg(flag_path("--secureboot-private-key", &sign.private_key))
+            .arg(flag_path("--secureboot-certificate", &sign.certificate));
         // Else ukify signs with sbsign. systemd-sbsign cannot tell whether
         // the kernel is already signed, so ukify has to be told to sign it.
-        if std::path::Path::new(SYSTEMD_SBSIGN).is_file() {
+        if Path::new(SYSTEMD_SBSIGN).is_file() {
             cmd.arg("--signtool=systemd-sbsign").arg("--sign-kernel");
         }
     }
 
-    let output = cmd
-        .output()
+    let stderr_path = scratch.path().join("stderr");
+    let stderr_file = std::fs::File::create(&stderr_path)
+        .with_context(|| format!("creating ukify stderr log {}", stderr_path.display()))?;
+    let status = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .status()
         .context("Failed to execute 'ukify' (systemd's UKI builder); is it installed?")?;
 
-    if !output.status.success() {
+    if !status.success() {
         use std::os::unix::process::ExitStatusExt;
-        let status = match (output.status.code(), output.status.signal()) {
+        let desc = match (status.code(), status.signal()) {
             (Some(code), _) => format!("exit code {code}"),
             (None, Some(signal)) => format!("killed by signal {signal}"),
-            (None, None) => output.status.to_string(),
+            (None, None) => status.to_string(),
         };
-        bail!("ukify failed ({status}):\n{}", String::from_utf8_lossy(&output.stderr));
+        let err_bytes = std::fs::read(&stderr_path).unwrap_or_default();
+        bail!("ukify failed ({desc}):\n{}", String::from_utf8_lossy(&err_bytes));
     }
 
     Ok(())
@@ -299,14 +371,15 @@ pub fn sign_efi(input: &std::path::Path, output: &std::path::Path, key: &SecureB
     // systemd-sbsign first (design 12: systemd 257 or newer), sbsign after.
     // Each signer gets its own explicit argument list; only the program that
     // is installed runs.
-    let attempts: Vec<(&str, Vec<std::ffi::OsString>)> = vec![
+    let attempts: Vec<(&str, Vec<OsString>)> = vec![
         (
             SYSTEMD_SBSIGN,
             vec![
                 "sign".into(),
-                format!("--private-key={}", key.private_key.display()).into(),
-                format!("--certificate={}", key.certificate.display()).into(),
-                format!("--output={}", output.display()).into(),
+                flag_path("--private-key", &key.private_key),
+                flag_path("--certificate", &key.certificate),
+                flag_path("--output", output),
+                "--".into(),
                 input.as_os_str().into(),
             ],
         ),
@@ -314,11 +387,12 @@ pub fn sign_efi(input: &std::path::Path, output: &std::path::Path, key: &SecureB
             "sbsign",
             vec![
                 "--key".into(),
-                key.private_key.as_os_str().into(),
+                safe_path(&key.private_key),
                 "--cert".into(),
-                key.certificate.as_os_str().into(),
+                safe_path(&key.certificate),
                 "--output".into(),
-                output.as_os_str().into(),
+                safe_path(output),
+                "--".into(),
                 input.as_os_str().into(),
             ],
         ),
@@ -361,14 +435,6 @@ sbsign comes with sbsigntools (Fedora/RHEL) or sbsigntool (Debian/Ubuntu)",
         missing.join(", ")
     );
 }
-/// ukify's `@<path>` argument (read the value from the file), with the path's
-/// bytes as they are.
-fn at_file(path: &std::path::Path) -> std::ffi::OsString {
-    let mut arg = std::ffi::OsString::from("@");
-    arg.push(path);
-    arg
-}
-
 /// The kernel command line built into the UKI at `uki`: its `.cmdline` PE
 /// section, without trailing NULs. A UKI without one has an empty line.
 pub fn read_cmdline(uki: &std::path::Path) -> Result<String> {
