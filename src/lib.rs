@@ -94,7 +94,7 @@ pub struct OsRelease {
     pub name: String,
     /// OS identifier (e.g., "levitateos").
     pub id: String,
-    /// OS version (e.g., "1.0").
+    /// OS version (e.g., "1.4.0").
     pub version: String,
 }
 
@@ -110,7 +110,7 @@ pub struct OsReleaseArgs {
     #[arg(long = "os-id", requires_all = ["os_name", "os_version"])]
     pub os_id: Option<String>,
 
-    /// OS version (e.g., "1.0")
+    /// OS version (e.g., "1.4.0")
     #[arg(long = "os-version", requires_all = ["os_name", "os_id"])]
     pub os_version: Option<String>,
 }
