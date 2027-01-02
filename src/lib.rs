@@ -267,6 +267,10 @@ or pass the path of a linuxx64.efi.stub that exists",
         );
     }
 
+    if let Some(ref os_release) = config.os_release {
+        let _ = os_release.to_content()?;
+    }
+
     if let Some(parent) = config.output.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             std::fs::create_dir_all(parent).with_context(|| {
@@ -274,6 +278,18 @@ or pass the path of a linuxx64.efi.stub that exists",
             })?;
         }
     }
+
+    let out_dir = config
+        .output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let tmp_output = tempfile::Builder::new()
+        .prefix(".recuki-")
+        .suffix(".efi")
+        .tempfile_in(out_dir)
+        .with_context(|| format!("creating temporary UKI file in {}", out_dir.display()))?;
+    let tmp_output_path = tmp_output.into_temp_path();
 
     // ukify reads the cmdline and os-release from files (`@path`).
     let scratch = match scratch_parent {
@@ -295,7 +311,7 @@ or pass the path of a linuxx64.efi.stub that exists",
         .arg(flag_path("--initrd", &config.initrd))
         .arg(flag_path("--stub", &config.stub))
         .arg(flag_at_file("--cmdline", &cmdline_file))
-        .arg(flag_path("--output", &config.output));
+        .arg(flag_path("--output", &tmp_output_path));
 
     if let Some(ref os_release) = config.os_release {
         let path = scratch.path().join("os-release");
@@ -326,14 +342,30 @@ or pass the path of a linuxx64.efi.stub that exists",
         .context("Failed to execute 'ukify' (systemd's UKI builder); is it installed?")?;
 
     if !status.success() {
+        use std::io::Read as _;
         use std::os::unix::process::ExitStatusExt;
         let desc = match (status.code(), status.signal()) {
             (Some(code), _) => format!("exit code {code}"),
             (None, Some(signal)) => format!("killed by signal {signal}"),
             (None, None) => status.to_string(),
         };
-        let err_bytes = std::fs::read(&stderr_path).unwrap_or_default();
+        let mut err_bytes = Vec::new();
+        if let Ok(f) = std::fs::File::open(&stderr_path) {
+            let _ = f.take(256 * 1024).read_to_end(&mut err_bytes);
+        }
         bail!("ukify failed ({desc}):\n{}", String::from_utf8_lossy(&err_bytes));
+    }
+
+    std::fs::File::open(&tmp_output_path)
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("syncing temporary UKI {}", tmp_output_path.display()))?;
+    tmp_output_path
+        .persist(&config.output)
+        .with_context(|| format!("moving UKI to {}", config.output.display()))?;
+    if let Err(err) = std::fs::File::open(out_dir).and_then(|d| d.sync_all()) {
+        if err.raw_os_error() != Some(22 /* EINVAL */) {
+            return Err(err).with_context(|| format!("syncing directory {}", out_dir.display()));
+        }
     }
 
     Ok(())
@@ -448,36 +480,58 @@ pub fn read_cmdline(uki: &std::path::Path) -> Result<String> {
 /// the UKI at `uki`, cut to the section's virtual size; `None` when the UKI
 /// has no such section.
 pub fn read_section(uki: &std::path::Path, name: &str) -> Result<Option<Vec<u8>>> {
-    let data = std::fs::read(uki).with_context(|| format!("reading {}", uki.display()))?;
-    let bad = || anyhow::anyhow!("{} is not a PE image", uki.display());
-    let u16_at = |at: usize| -> Result<usize> {
-        data.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(bad)
-    };
-    let u32_at = |at: usize| -> Result<usize> {
-        data.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or_else(bad)
-    };
-    if data.get(..2) != Some(b"MZ") {
-        return Err(bad());
-    }
-    let pe = u32_at(0x3c)?;
-    if data.get(pe..pe + 4) != Some(b"PE\0\0") {
-        return Err(bad());
-    }
+    use std::io::{Read as _, Seek as _, SeekFrom};
     let mut wanted = [0u8; 8];
     if name.len() > wanted.len() {
         anyhow::bail!("PE section names have at most 8 bytes; '{name}' has {}", name.len());
     }
     wanted[..name.len()].copy_from_slice(name.as_bytes());
-    let sections = u16_at(pe + 6)?;
-    let table = pe + 24 + u16_at(pe + 20)?;
+    let mut file = std::fs::File::open(uki).with_context(|| format!("reading {}", uki.display()))?;
+    let bad = || anyhow::anyhow!("{} is not a PE image", uki.display());
+    let file_len = file.metadata().with_context(|| format!("reading {}", uki.display()))?.len();
+    let read_at = |f: &mut std::fs::File, at: u64, buf: &mut [u8]| -> Result<()> {
+        let end = at.checked_add(buf.len() as u64).ok_or_else(bad)?;
+        if end > file_len {
+            return Err(bad());
+        }
+        f.seek(SeekFrom::Start(at)).map_err(|_| bad())?;
+        f.read_exact(buf).map_err(|_| bad())
+    };
+    let mut mz = [0u8; 2];
+    read_at(&mut file, 0, &mut mz)?;
+    if &mz != b"MZ" {
+        return Err(bad());
+    }
+    let mut pe_buf = [0u8; 4];
+    read_at(&mut file, 0x3c, &mut pe_buf)?;
+    let pe = u32::from_le_bytes(pe_buf) as u64;
+    let mut coff = [0u8; 24];
+    read_at(&mut file, pe, &mut coff)?;
+    if &coff[..4] != b"PE\0\0" {
+        return Err(bad());
+    }
+    let sections = u16::from_le_bytes([coff[6], coff[7]]) as u64;
+    let opt_size = u16::from_le_bytes([coff[20], coff[21]]) as u64;
+    let table = pe.checked_add(24).and_then(|v| v.checked_add(opt_size)).ok_or_else(bad)?;
+    let mut header = [0u8; 40];
     for index in 0..sections {
-        let header = table + index * 40;
-        if data.get(header..header + 8).ok_or_else(bad)? != wanted {
+        let off = table.checked_add(index * 40).ok_or_else(bad)?;
+        read_at(&mut file, off, &mut header)?;
+        if header[..8] != wanted {
             continue;
         }
-        let size = u32_at(header + 8)?.min(u32_at(header + 16)?);
-        let start = u32_at(header + 20)?;
-        return Ok(Some(data.get(start..start + size).ok_or_else(bad)?.to_vec()));
+        let vsize = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as u64;
+        let rsize = u32::from_le_bytes([header[16], header[17], header[18], header[19]]) as u64;
+        let start = u32::from_le_bytes([header[20], header[21], header[22], header[23]]) as u64;
+        let size = vsize.min(rsize);
+        let end = start.checked_add(size).ok_or_else(bad)?;
+        if end > file_len {
+            return Err(bad());
+        }
+        let mut out = vec![0u8; usize::try_from(size).map_err(|_| bad())?];
+        file.seek(SeekFrom::Start(start)).map_err(|_| bad())?;
+        file.read_exact(&mut out).map_err(|_| bad())?;
+        return Ok(Some(out));
     }
     Ok(None)
 }
